@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Bash syntax
+        run: |
+          bash -n install.sh
+          bash -n tests/regression.sh
+      - name: Run ShellCheck
+        run: |
+          docker run --rm --network none --workdir /suite \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/install.sh,target=/suite/install.sh,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/tests/regression.sh,target=/suite/regression.sh,readonly" \
+            koalaman/shellcheck:v0.12.0 install.sh regression.sh
+
+  regression:
+    name: Regression (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12-slim
+          - ubuntu:24.04
+          - rockylinux/rockylinux:9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install regression dependencies in the container image
+        env:
+          BASE_IMAGE: ${{ matrix.image }}
+        run: |
+          docker build --tag hy2-regression - <<EOF
+          FROM $BASE_IMAGE
+          RUN if command -v apt-get >/dev/null; then \
+                apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                  diffutils jq openssl python3 tar util-linux; \
+              else \
+                dnf install -y --setopt=install_weak_deps=False diffutils jq openssl python3 tar util-linux; \
+              fi
+          EOF
+      - name: Run isolated CLI regression tests
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/install.sh,target=/suite/install.sh,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/tests/regression.sh,target=/suite/regression.sh,readonly" \
+            hy2-regression bash /suite/regression.sh /suite/install.sh
