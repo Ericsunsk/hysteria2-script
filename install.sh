@@ -163,39 +163,44 @@ run_config_update() {
 
 # 检查是否为 Docker 模式部署
 is_docker_mode() {
-    if [[ -f /etc/hysteria/docker-compose.yml ]]; then
-        return 0
-    else
-        return 1
-    fi
+    [[ -f /etc/hysteria/docker-compose.yml ]]
 }
 
-docker_container_running() {
-    local state
-    state=$(docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null) || return 1
-    case "$state" in
+docker_running_state() {
+    case "$1" in
         running) printf 'true\n' ;;
         created|exited) printf 'false\n' ;;
         *) return 1 ;;
     esac
 }
 
-# 获取服务运行状态 (自动区分 Systemd 与 Docker)
-get_service_status() {
-    if is_docker_mode; then
-        case "$(docker_container_running hysteria-server)" in
-            true) echo -e "${GREEN}🐳 运行中 (Docker 容器)${NC}" ;;
-            false) echo -e "${RED}🔴 已停止 (Docker 容器)${NC}" ;;
-            *) echo -e "${YELLOW}⚪ 容器状态异常或无法确认${NC}" ;;
-        esac
+docker_container_running() {
+    local state
+    state=$(docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null) || return 1
+    docker_running_state "$state"
+}
+
+docker_status_and_image() {
+    local details state image
+    details=$(docker inspect -f '{{.State.Status}} {{.Image}}' hysteria-server 2>/dev/null) || return 1
+    read -r state image <<< "$details"
+    state=$(docker_running_state "$state") || return 1
+    printf '%s %s\n' "$state" "$image"
+}
+
+hysteria_compose_project() {
+    local project
+    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' hysteria-server) &&
+        [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || return 1
+    printf '%s\n' "$project"
+}
+
+hysteria_service_action() {
+    local action=$1 project=${2:-}
+    if [[ -n "$project" ]]; then
+        hysteria_compose -p "$project" -f /etc/hysteria/docker-compose.yml "$action" hysteria
     else
-        if ! command -v hysteria &>/dev/null; then
-            echo -e "${YELLOW}⚪ 未安装 (Not Installed)${NC}"
-        elif systemctl is-active --quiet hysteria-server.service 2>/dev/null; then
-            echo -e "${GREEN}🟢 运行中 (Systemd)${NC}"
-        else
-            echo -e "${RED}🔴 已停止 (Systemd)${NC}"
-        fi
+        systemctl "$action" hysteria-server.service
     fi
 }
 
@@ -219,6 +224,7 @@ systemd_hysteria_binary() {
 }
 
 docker_kernel_version() {
+    [[ "$1" =~ ^sha256:[0-9a-f]{64}$ && ( "$2" == true || "$2" == false ) ]] || return 1
     if [[ "$2" == true ]]; then
         read_kernel_version docker exec hysteria-server hysteria version
     else
@@ -226,23 +232,22 @@ docker_kernel_version() {
     fi
 }
 
-get_hysteria_version() {
-    local image running binary
-    if is_docker_mode; then
-        image=$(docker inspect -f '{{.Image}}' hysteria-server 2>/dev/null) &&
-            running=$(docker_container_running hysteria-server) &&
-            [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-        docker_kernel_version "$image" "$running"
-    else
-        binary=$(systemd_hysteria_binary) || return 1
-        read_kernel_version "$binary" version
-    fi
+systemd_kernel_version() {
+    local binary
+    binary=$(systemd_hysteria_binary) || return 1
+    read_kernel_version "$binary" version
 }
 
 show_versions() {
-    local version
+    local version running image
     printf '管理脚本版本: %s\n' "$SCRIPT_VERSION"
-    if ! version=$(get_hysteria_version); then
+    if is_docker_mode; then
+        IFS=' ' read -r running image <<< "$(docker_status_and_image)"
+        version=$(docker_kernel_version "$image" "$running")
+    else
+        version=$(systemd_kernel_version)
+    fi
+    if [[ -z "$version" ]]; then
         printf '内核版本: 无法确认\n'
         return 1
     fi
@@ -658,7 +663,7 @@ calculate_dynamic_quic_windows() {
     local max_conn=$bdp_bytes
     if [ "$max_conn" -lt 16777216 ]; then max_conn=16777216; fi
 
-    local max_cap=33554432 # 默认 32MB
+    local max_cap
     if [ "$total_ram_mb" -le 1024 ]; then
         max_cap=16777216 # 1GB 及以下内存最高限制 16MB 窗口
     elif [ "$total_ram_mb" -le 2048 ]; then
@@ -1055,14 +1060,15 @@ systemd_kernel_running() {
 }
 
 release_asset() {
-    local arch
-    case "$(uname -m)" in
+    local machine arch
+    machine=$(uname -m)
+    case "$machine" in
         x86_64|amd64) arch=amd64 ;;
         i[3-6]86) arch=386 ;;
         aarch64|arm64) arch=arm64 ;;
         armv[5-8]*|armhf) arch=arm ;;
         loongarch64) arch=loong64 ;;
-        ppc64le|riscv64|s390x) arch=$(uname -m) ;;
+        ppc64le|riscv64|s390x) arch=$machine ;;
         mips64el) arch=mips64le ;;
         mipsel) arch=mipsle ;;
         *) return 1 ;;
@@ -1268,13 +1274,17 @@ EOF
         fi
         [[ "$new_image" =~ ^sha256:[0-9a-f]{64}$ ]] ||
             fail_kernel_change "候选 Docker 镜像 ID 无效。"
-        new_version=$(docker_kernel_version "$new_image" false) ||
-            fail_kernel_change "无法确认候选 Docker 内核版本。"
+        if [[ "$new_image" == "$old_image" && "$running" == false ]]; then
+            new_version=$old_version
+        else
+            new_version=$(docker_kernel_version "$new_image" false) ||
+                fail_kernel_change "无法确认候选 Docker 内核版本。"
+        fi
         if [[ "$new_image" == "$old_image" ]]; then
             [[ "$old_version" == "$new_version" ]] || fail_kernel_change "Docker 容器与本地镜像的版本不一致。"
             log_info "Hysteria 2 已运行所选镜像（$old_version）。"
         else
-            [[ "$(docker_kernel_version "$old_image" false)" == "$old_version" ]] ||
+            [[ "$running" == false || "$(docker_kernel_version "$old_image" false)" == "$old_version" ]] ||
                 fail_kernel_change "原容器和镜像的内核版本不一致，无法安全回退。"
             if ! docker image save -o "$stage/image.tar" "$old_image" || [[ ! -s "$stage/image.tar" ]] ||
                 ! printf '%s\n' "$old_image" > "$stage/image.id"; then
@@ -1684,8 +1694,7 @@ EOF
             read -r old_docker_project old_docker_service old_docker_image <<< "$state"
             if [[ ! "$old_docker_project" =~ ^[a-z0-9][a-z0-9_-]*$ ||
                 "$old_docker_service" != hysteria ||
-                ! "$old_docker_image" =~ ^sha256:[0-9a-f]{64}$ ||
-                -z "$old_docker_running" ]]; then
+                ! "$old_docker_image" =~ ^sha256:[0-9a-f]{64}$ ]]; then
                 fail_deployment "无法识别旧容器的 Compose 项目、镜像或运行状态。"
             fi
             compose_args=(-p "$old_docker_project" "${compose_args[@]}")
@@ -1977,16 +1986,8 @@ install_hysteria2() {
     fi
 
     # 动态计算 QUIC 4 项窗口参数
-    local quic_wins
-    quic_wins=$(calculate_dynamic_quic_windows "$raw_down")
-    local init_str
-    init_str=$(echo "$quic_wins" | cut -d: -f1)
-    local max_str
-    max_str=$(echo "$quic_wins" | cut -d: -f2)
-    local init_cn
-    init_cn=$(echo "$quic_wins" | cut -d: -f3)
-    local max_cn
-    max_cn=$(echo "$quic_wins" | cut -d: -f4)
+    local init_str max_str init_cn max_cn
+    IFS=: read -r init_str max_str init_cn max_cn <<< "$(calculate_dynamic_quic_windows "$raw_down")"
 
     local obfs_yaml=""
     if [[ -n "$OBFS_PASS" ]]; then
@@ -2150,25 +2151,17 @@ write_tuned_config() {
 tune_existing_config() {
     check_root
     # 保留在 run_config_update 的子进程作用域中，供 EXIT trap 恢复配置。
-    config_dir=/etc/hysteria unit=hysteria-server.service
-    config_file="$config_dir/config.yaml" compose_file="$config_dir/docker-compose.yml"
+    config_dir=/etc/hysteria
+    config_file="$config_dir/config.yaml"
     work_dir="" candidate="" backup="" old_running="" compose_project=""
     docker_mode=0 installing=0 service_touched=0
 
     # 通过 EXIT trap 进入回滚。
     # shellcheck disable=SC2329
     restore_tuned_service() {
-        if (( docker_mode )); then
-            if [[ "$old_running" == true ]]; then
-                hysteria_compose -p "$compose_project" -f "$compose_file" restart hysteria || return 1
-            else
-                hysteria_compose -p "$compose_project" -f "$compose_file" stop hysteria || return 1
-            fi
-        elif [[ "$old_running" == true ]]; then
-            systemctl restart "$unit" || return 1
-        else
-            systemctl stop "$unit" || return 1
-        fi
+        local action=stop
+        [[ "$old_running" != true ]] || action=restart
+        hysteria_service_action "$action" "$compose_project" || return 1
         sleep 2
         [[ "$(hysteria_service_state "$docker_mode")" == "$old_running" ]]
     }
@@ -2238,8 +2231,7 @@ tune_existing_config() {
 
     if is_docker_mode; then
         docker_mode=1
-        if ! compose_project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' hysteria-server) ||
-            [[ ! "$compose_project" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+        if ! compose_project=$(hysteria_compose_project); then
             log_err "无法识别运行 Hysteria 容器的 Docker Compose 项目。"
             return 1
         fi
@@ -2268,11 +2260,11 @@ tune_existing_config() {
     fi
     service_touched=1
     if (( docker_mode )); then
-        if ! hysteria_compose -p "$compose_project" -f "$compose_file" restart hysteria; then
+        if ! hysteria_service_action restart "$compose_project"; then
             log_err "Docker Compose 重启失败。"
             return 1
         fi
-    elif ! systemctl reload "$unit" 2>/dev/null && ! systemctl restart "$unit"; then
+    elif ! hysteria_service_action reload 2>/dev/null && ! hysteria_service_action restart; then
         log_err "Systemd 重载及重启 Hysteria 失败。"
         return 1
     fi
@@ -2469,7 +2461,7 @@ def describe_node(config):
 
 def config_tls(data):
     config = config_sections(data)
-    if not isinstance(config, dict) or not config:
+    if not config:
         raise InvalidMaintenanceData("未能识别常规 YAML 配置。")
     listen_ports(config)
     tls, acme = config.get("tls"), config.get("acme")
@@ -2504,15 +2496,14 @@ def tls_paths(data, config_dir):
     paths = config_tls(data)
     if paths is None:
         return None, False
-    paths = [os.path.abspath(os.path.join(config_dir, path)) for path in paths]
+    paths = tuple(os.path.abspath(os.path.join(config_dir, path)) for path in paths)
     managed = tuple(os.path.join(config_dir, name) for name in CERT_NAMES)
-    if any(path in managed for path in paths) and tuple(paths) != managed:
+    if any(path in managed for path in paths) and paths != managed:
         raise InvalidMaintenanceData("受管 TLS 证书和私钥需要成对使用。")
-    return paths, tuple(paths) == managed
+    return paths, paths == managed
 
 
-def check_config(files, config_dir):
-    paths, managed = tls_paths(files[CONFIG_NAME], config_dir)
+def check_tls(files, paths, managed):
     if paths is None:
         print("ACME 域名配置通过静态检查。证书缓存及签发状态由内核管理。")
         return
@@ -2593,10 +2584,10 @@ def stage_restore(config_dir, source, stage):
             files[name] = archive.read(entry)
     if CONFIG_NAME not in files:
         raise InvalidMaintenanceData("备份缺少 Hysteria 配置文件。")
-    _, managed = tls_paths(files[CONFIG_NAME], config_dir)
+    paths, managed = tls_paths(files[CONFIG_NAME], config_dir)
     if set(files) != (allowed if managed else {CONFIG_NAME}):
         raise InvalidMaintenanceData("备份内容与配置引用的证书范围不一致。")
-    check_config(files, config_dir)
+    check_tls(files, paths, managed)
 
     directory_owner = os.stat(config_dir)
     for name, data in files.items():
@@ -2626,7 +2617,7 @@ try:
         if action == "node":
             describe_node(config_sections(files[CONFIG_NAME]))
         elif action == "check":
-            check_config(files, config_dir)
+            check_tls(files, *tls_paths(files[CONFIG_NAME], config_dir))
         else:
             create_backup(files, config_dir, *sys.argv[3:])
 except InvalidMaintenanceData as error:
@@ -2890,8 +2881,7 @@ view_logs() {
 }
 
 change_service_state() {
-    local action=$1 expected operation docker_mode=0 compose_project
-    local -a manager=(systemctl "$action" hysteria-server.service)
+    local action=$1 expected operation docker_mode=0 compose_project=""
     case "$action" in
         restart) expected=true; operation=重启 ;;
         stop) expected=false; operation=停止 ;;
@@ -2899,14 +2889,12 @@ change_service_state() {
     log_info "正在${operation} Hysteria 2 服务..."
     if is_docker_mode; then
         docker_mode=1
-        if ! compose_project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' hysteria-server) ||
-            [[ ! "$compose_project" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+        if ! compose_project=$(hysteria_compose_project); then
             log_err "无法识别 Hysteria 容器的 Docker Compose 项目。"
             return 1
         fi
-        manager=(hysteria_compose -p "$compose_project" -f /etc/hysteria/docker-compose.yml "$action" hysteria)
     fi
-    if ! "${manager[@]}"; then
+    if ! hysteria_service_action "$action" "$compose_project"; then
         log_err "Hysteria 2 服务${operation}命令失败。"
         return 1
     fi
@@ -2937,11 +2925,9 @@ remove_hysteria_container() {
     [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ && "$service" == hysteria && "$mount" == managed &&
         ( -z "$compose_files" || "${compose_files%%,*}" == "$compose_file" ) ]] || return 1
     running=$(docker_container_running "$container") || return 1
-    case "$running" in
-        true) docker stop "$container" >/dev/null || return 1 ;;
-        false) ;;
-        *) return 1 ;;
-    esac
+    if [[ "$running" == true ]]; then
+        docker stop "$container" >/dev/null || return 1
+    fi
     # 不使用强制删除。若容器仍在运行，Docker 会拒绝删除。
     docker rm "$container" >/dev/null &&
         container=$(docker ps "${filter[@]}") && [[ -z "$container" ]]
@@ -3200,29 +3186,42 @@ EOF
     printf '%b==================================================%b\n\n' "$GREEN" "$NC"
 }
 
+show_menu_service() {
+    local status version running image
+    if is_docker_mode; then
+        IFS=' ' read -r running image <<< "$(docker_status_and_image)"
+        case "$running" in
+            true) status="${GREEN}🐳 运行中 (Docker 容器)${NC}" ;;
+            false) status="${RED}🔴 已停止 (Docker 容器)${NC}" ;;
+            *) status="${YELLOW}⚪ 容器状态异常或无法确认${NC}" ;;
+        esac
+        version=$(docker_kernel_version "$image" "$running") || version=未知
+    else
+        if ! command -v hysteria &>/dev/null; then
+            status="${YELLOW}⚪ 未安装 (Not Installed)${NC}"
+        elif systemctl is-active --quiet hysteria-server.service 2>/dev/null; then
+            status="${GREEN}🟢 运行中 (Systemd)${NC}"
+        else
+            status="${RED}🔴 已停止 (Systemd)${NC}"
+        fi
+        version=$(systemd_kernel_version) || version=未知
+    fi
+    printf '%b\n' "  服务状态 (Status)  : ${status}" "  内核版本 (Version) : ${GREEN}⚡ ${version}${NC}"
+}
+
 # 主菜单 (标准化控制台，循环交互)
 show_menu() {
+    local choice backup_path raw_listen
     while true; do
         clear
-        local service_stat
-        service_stat=$(get_service_status)
-        local current_ver
-        current_ver=$(get_hysteria_version) || current_ver=未知
-
         local listen_info="${NC}⚪ 未配置"
         local obfs_info="${NC}⚪ 未启用"
         if [[ -f /etc/hysteria/config.yaml ]]; then
-            local raw_listen
-            raw_listen=$(grep 'listen:' /etc/hysteria/config.yaml | head -n1 | awk '{print $2}')
+            raw_listen=$(awk '/listen:/ { print $2; exit }' /etc/hysteria/config.yaml)
             listen_info="${PURPLE}🌐 UDP ${raw_listen}${NC}"
             if grep -q "salamander" /etc/hysteria/config.yaml 2>/dev/null; then
                 obfs_info="${YELLOW}🔒 Salamander 混淆${NC}"
             fi
-        fi
-
-        local ver_show="${GREEN}⚡ ${current_ver}${NC}"
-        if [[ "$current_ver" == "无" ]]; then
-            ver_show="${NC}⚪ 无"
         fi
 
         echo -e "${CYAN}================================================================${NC}"
@@ -3230,8 +3229,7 @@ show_menu() {
         echo -e "${CYAN}  官方项目: https://github.com/apernet/hysteria                 ${NC}"
         echo -e "${CYAN}  开源脚本: https://github.com/Ericsunsk/hysteria2-script       ${NC}"
         echo -e "${CYAN}================================================================${NC}"
-        echo -e "  服务状态 (Status)  : ${service_stat}"
-        echo -e "  内核版本 (Version) : ${ver_show}"
+        show_menu_service
         echo -e "  监听配置 (Listen)  : ${listen_info}"
         echo -e "  报文混淆 (Obfs)    : ${obfs_info}"
         echo -e "${CYAN}================================================================${NC}"
@@ -3256,25 +3254,25 @@ show_menu() {
         read -rp "请输入选项 [0-9, 11-16, 00]: " choice || return 0
 
         case "$choice" in
-            1) install_hysteria2 ;;
-            2) run_config_update tune_existing_config ;;
-            3) update_hysteria_binary ;;
-            4) setup_cron_maintenance ;;
-            5) view_logs ;;
-            6) change_service_state restart ;;
-            7) change_service_state stop ;;
-            8) show_node_info ;;
-            9) uninstall_hysteria2 ;;
-            11) doctor_hysteria ;;
-            12) run_config_update backup_hysteria ;;
+            1) run_command install ;;
+            2) run_command tune ;;
+            3) run_command update ;;
+            4) run_command cron ;;
+            5) run_command logs ;;
+            6) run_command restart ;;
+            7) run_command stop ;;
+            8) run_command info ;;
+            9) run_command uninstall ;;
+            11) run_command doctor ;;
+            12) run_command backup ;;
             13)
                 read -rp "请输入备份文件路径：" backup_path || return 0
-                run_config_update restore_hysteria "$backup_path"
+                run_command restore "$backup_path"
                 ;;
-            14) rollback_hysteria_binary ;;
-            15) show_versions ;;
-            16) manage_kernel ;;
-            00) update_script ;;
+            14) run_command rollback ;;
+            15) run_command version ;;
+            16) run_command kernel ;;
+            00) run_command upgrade ;;
             0) exit 0 ;;
             *) log_err "无效选项，请重新输入！" ;;
         esac
@@ -3284,59 +3282,29 @@ show_menu() {
     done
 }
 
-# 入口
+run_command() {
+    case "$1" in
+        install) install_hysteria2 ;;
+        tune) run_config_update tune_existing_config ;;
+        kernel) shift; manage_kernel "$@" ;;
+        cron) setup_cron_maintenance ;;
+        update) update_hysteria_binary ;;
+        rollback) rollback_hysteria_binary ;;
+        version) show_versions ;;
+        00|update-script|upgrade|self-update) update_script ;;
+        uninstall) uninstall_hysteria2 ;;
+        restart|stop) change_service_state "$1" ;;
+        status|log|logs) view_logs ;;
+        info|node) show_node_info ;;
+        doctor) doctor_hysteria "${@:2}" ;;
+        backup) run_config_update backup_hysteria "${@:2}" ;;
+        restore) run_config_update restore_hysteria "${@:2}" ;;
+        *) show_menu ;;
+    esac
+}
+
+# 保留顶层 case 和文件末尾的 esac，供旧版 hy2 upgrade 校验。
 case "${1:-}" in
-    install)
-        install_hysteria2
-        ;;
-    tune)
-        run_config_update tune_existing_config
-        ;;
-    kernel)
-        shift
-        manage_kernel "$@"
-        ;;
-    cron)
-        setup_cron_maintenance
-        ;;
-    update)
-        update_hysteria_binary
-        ;;
-    rollback)
-        rollback_hysteria_binary
-        ;;
-    version)
-        show_versions
-        ;;
-    00|update-script|upgrade|self-update)
-        update_script
-        ;;
-    uninstall)
-        uninstall_hysteria2
-        ;;
-    restart|stop)
-        change_service_state "$1"
-        ;;
-    status|log|logs)
-        view_logs
-        ;;
-    info|node)
-        show_node_info
-        ;;
-    doctor)
-        doctor_hysteria "${@:2}"
-        ;;
-    backup)
-        run_config_update backup_hysteria "${@:2}"
-        ;;
-    restore)
-        run_config_update restore_hysteria "${@:2}"
-        ;;
-    "")
-        shortcut_register
-        show_menu
-        ;;
-    *)
-        show_menu
-        ;;
+    "") shortcut_register; show_menu ;;
+    *) run_command "$@" ;;
 esac

@@ -45,13 +45,13 @@ jobs:
         env:
           BASE_IMAGE: ${{ matrix.image }}
         run: |
+          packages='diffutils jq openssl python3 tar util-linux'
           docker build --tag hy2-regression - <<EOF
           FROM $BASE_IMAGE
           RUN if command -v apt-get >/dev/null; then \
-                apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                  diffutils jq openssl python3 tar util-linux; \
+                apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $packages; \
               else \
-                dnf install -y --setopt=install_weak_deps=False diffutils jq openssl python3 tar util-linux; \
+                dnf install -y --setopt=install_weak_deps=False $packages; \
               fi
           EOF
       - name: Run isolated CLI regression tests

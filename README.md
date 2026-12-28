@@ -5,7 +5,7 @@
 [![Platform Support](https://img.shields.io/badge/CI-Debian%2012%20%2F%20Ubuntu%2024.04%20%2F%20Rocky%209-orange)](.github/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-基于 [Hysteria 2 官方标准文档](https://v2.hysteria.network) 与 [GitHub 官方仓库 (apernet/hysteria)](https://github.com/apernet/hysteria) 深度打造的高性能、自动化 VPS 部署与调优脚本。
+在 Linux VPS 上部署、调优和维护 Hysteria 2。参见[上游文档](https://v2.hysteria.network)和[源码](https://github.com/apernet/hysteria)。
 
 ---
 
@@ -83,7 +83,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Ericsunsk/hysteria2-script/m
 
 ### 平台与验证
 
-支持具备相应包管理器、服务管理器和内核能力的 Linux VPS。CI 在 Debian 12、Ubuntu 24.04 和 Rocky Linux 9 容器中运行，使用只读挂载和无网络环境。CentOS、AlmaLinux 和 Arch 有安装分支，验证矩阵覆盖前述三个发行版。测试用临时文件及命令桩模拟包管理器、Systemd、Docker、防火墙和网络，可在本地执行以下检查。见 [CI 工作流](.github/workflows/ci.yml)。
+支持具备相应包管理器、服务管理器和内核能力的 Linux VPS。CI 在 Debian 12、Ubuntu 24.04 和 Rocky Linux 9 容器中使用只读挂载和无网络环境验证，安装脚本还提供 CentOS、AlmaLinux 和 Arch 分支。测试用临时文件及命令桩模拟包管理器、Systemd、Docker、防火墙和网络，可在本地执行以下检查。见 [CI 工作流](.github/workflows/ci.yml)。
 
 ```bash
 bash -n install.sh && bash -n tests/regression.sh
@@ -122,9 +122,3 @@ proxies:
 ## 📜 开源许可
 
 本项目使用 [MIT License](LICENSE) 开源。
-
-## 🛠️ 参考链接
-
-- **Hysteria 2 GitHub 官方仓库**：[apernet/hysteria](https://github.com/apernet/hysteria)
-- **Hysteria 2 官方文档**：[v2.hysteria.network](https://v2.hysteria.network)
-- **本项目仓库**：[Ericsunsk/hysteria2-script](https://github.com/Ericsunsk/hysteria2-script)

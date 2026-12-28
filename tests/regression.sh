@@ -29,11 +29,6 @@ cat > "$bin/stub" <<'STUB' || exit 1
 #!/bin/bash
 
 log() { printf '%s\n' "$*" >> "$SANDBOX/trace"; }
-installer() {
-    printf '%s\n' \
-        'printf "installer\n" >> "$SANDBOX/trace"' \
-        'printf "[Service]\nExecStart=%s/usr/local/bin/hysteria server --config %s/etc/hysteria/config.yaml\nAmbientCapabilities=CAP_NET_ADMIN\n" "$SANDBOX" "$SANDBOX" > "$SANDBOX/etc/systemd/system/hysteria-server.service"'
-}
 kernel_asset() {
     printf '%s\n' '#!/bin/bash' '[[ "$1" == version ]] || exit 1' "printf 'Version: %s\\n' '$release_version'"
 }
@@ -100,12 +95,10 @@ case ${0##*/} in
                 ;;
             *get.hy2.sh*)
                 while [[ $# -gt 1 && "$1" != -o ]]; do shift; done
-                if [[ "$1" == -o ]]; then
-                    [[ "$2" == "$SANDBOX/"* ]] || exit 1
-                    installer > "$2"
-                else
-                    installer
-                fi
+                [[ "$1" == -o && "$2" == "$SANDBOX/"* ]] || exit 1
+                printf '%s\n' \
+                    'printf "installer\n" >> "$SANDBOX/trace"' \
+                    'printf "[Service]\nExecStart=%s/usr/local/bin/hysteria server --config %s/etc/hysteria/config.yaml\nAmbientCapabilities=CAP_NET_ADMIN\n" "$SANDBOX" "$SANDBOX" > "$SANDBOX/etc/systemd/system/hysteria-server.service"' > "$2"
                 ;;
             *api.ipify.org*)
                 [[ "$FAULT" != ipv6-only ]] || exit 7
@@ -159,7 +152,6 @@ case ${0##*/} in
                     shift
                 done
                 ;;
-            ecparam) printf 'test key parameters\n' ;;
             x509) printf 'subject=CN = bing.com\n' ;;
             *) exit 1 ;;
         esac
@@ -290,7 +282,6 @@ case ${0##*/} in
                 if [[ " $* " == *' up '* ]]; then : > "$SANDBOX/docker-active"; else rm -f "$SANDBOX/docker-active"; fi
                 ;;
             ' ps '*)
-                [[ "$FAULT" != docker-state ]] || exit 1
                 [[ -f "$SANDBOX/docker-id" ]] || exit 0
                 container_id=$(real-cat "$SANDBOX/docker-id")
                 if [[ " $* " != *' id='* || " $* " == *" id=$container_id "* ]]; then
@@ -299,8 +290,11 @@ case ${0##*/} in
                 ;;
             ' inspect '*)
                 [[ -f "$SANDBOX/docker-id" ]] || exit 1
+                log "docker inspect $3"
                 case "$3" in
                     '{{.State.Status}}') printf '%s\n' "$container_state" ;;
+                    '{{.State.Status}} {{.Image}}')
+                        printf '%s %s\n' "$container_state" "$(real-cat "$SANDBOX/docker-image")" ;;
                     *com.docker.compose.project.config_files*'.Mounts'*)
                         compose_path="$SANDBOX/etc/hysteria/docker-compose.yml"
                         mount=managed
@@ -310,7 +304,6 @@ case ${0##*/} in
                         ;;
                     *com.docker.compose.project*'{{.Image}}'*)
                         printf 'old-project hysteria %s\n' "$(real-cat "$SANDBOX/docker-image")" ;;
-                    *com.docker.compose.project*com.docker.compose.service*) printf 'old-project hysteria\n' ;;
                     *com.docker.compose.project*) printf 'old-project\n' ;;
                     '{{.Image}}') real-cat "$SANDBOX/docker-image" ;;
                     *) exit 1 ;;
@@ -418,7 +411,7 @@ case ${0##*/} in
                 [[ "$FAULT" == service-remains || "$FAULT" == manual-service-state ]] ||
                     rm -f -- "$SANDBOX/systemd-active"
                 ;;
-            daemon-reload) [[ "$FAULT" != daemon-reload ]] ;;
+            daemon-reload) ;;
             *) exit 1 ;;
         esac
         ;;
@@ -1462,24 +1455,55 @@ version_without_kernel() {
 
 test_case '未安装 Hysteria 时 version 仍明确输出管理脚本版本' version_without_kernel
 
+docker_version_snapshot() {
+    local expected_status=$1 inspect='docker inspect {{.State.Status}} {{.Image}}'
+    docker_fixture
+    if [[ "$expected_status" == 已停止 ]]; then rm "$sandbox/docker-active"; fi
+    run_cli ''
+    [[ "$status" -eq 0 ]]
+    has "$expected_status (Docker 容器)" "$sandbox/output"
+    grep -Eq '^  内核版本 \(Version\) : .*v2\.6\.0' "$sandbox/output"
+    [[ "$(grep '^docker inspect ' "$sandbox/trace")" == "$inspect" ]]
+
+    : > "$sandbox/trace"
+    run_cli '' version
+    [[ "$status" -eq 0 ]]
+    has '内核版本: v2.6.0' "$sandbox/output"
+    [[ "$(grep '^docker inspect ' "$sandbox/trace")" == "$inspect" ]]
+}
+
+unknown_cli_uses_numeric_menu() {
+    rm "$sandbox/usr/local/bin/hy2"
+    run_cli $'version\n' unknown-command
+    [[ "$status" -eq 0 ]]
+    has 'Hysteria 2 自动化管理面板' "$sandbox/output"
+    has '无效选项' "$sandbox/output"
+    no '管理脚本版本:' "$sandbox/output"
+    [[ ! -e "$sandbox/usr/local/bin/hy2" && ! -L "$sandbox/usr/local/bin/hy2" ]]
+}
+
+test_case 'Docker 运行时菜单和 version 各查询一次容器并显示内核版本' docker_version_snapshot 运行中
+test_case 'Docker 停止时菜单和 version 各查询一次容器并显示内核版本' docker_version_snapshot 已停止
+test_case '未知命令进入菜单，菜单拒绝 version 文本选项' unknown_cli_uses_numeric_menu
+
 client_output() {
-    local mode=$1 input expected_host expected_yaml_host expected_cert
+    local mode=$1 tls_input expected_host expected_yaml_host expected_cert
     case "$mode" in
         acme)
-            input=$'1\n2\nnode-a.example\n\ny\nob fs&\\\'"\n2\n20000-30000\np@ ss:#\\\'"\n\nn\n'
+            tls_input=$'2\nnode-a.example\n\n'
             expected_host=node-a.example:20000
             expected_yaml_host=node-a.example
             expected_cert=0
             ;;
         ipv6)
             fault=ipv6-only
-            input=$'1\n1\ny\nob fs&\\\'"\n2\n20000-30000\np@ ss:#\\\'"\n\nn\n'
+            tls_input=$'1\n'
             expected_host='[2001:db8::1]:20000'
             expected_yaml_host=2001:db8::1
             expected_cert=1
             ;;
     esac
-    run_cli "$input" install
+    run_cli $'1\n'"$tls_input"$'y\nob fs&\\\'"\n2\n20000-30000\np@ ss:#\\\'"\n\nn\n' install
     [[ "$status" -eq 0 ]]
     grep 'hysteria2://' "$sandbox/output" > "$sandbox/install-link"
     sed -n '/^proxies:/,/^[^ ]/{ /^proxies:/p; /^ /p; }' "$sandbox/output" > "$sandbox/install-client"
