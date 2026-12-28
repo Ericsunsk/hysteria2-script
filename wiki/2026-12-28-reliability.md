@@ -53,4 +53,12 @@ Standards 记录 8 项，影响最大的是误删其他部署和丢失参数原�
 
 2026-12-28，在 Docker Desktop Engine 29.10.2 和 Compose v5.8.1 中，按本地镜像 ID 重建的隔离容器分别维持运行和停机状态。另按 `Ericsunsk/hysteria2-script@36ee98f` 的模板检查了临时项目和挂载。暂停和重启中的容器都曾返回 `Running=true`，`Status` 能区分两种状态。Compose V1 的兼容性由命令桩覆盖。
 
+## 冗余审计与兼容性
+
+2026-12-28，`Ericsunsk/hysteria2-script@ddd060e` 收录了上文的运维改动，其脚本、回归、README 和 CI 与本地 `Ericsunsk/hysteria2-script@a07d00c` 一致。用户随后要求审计并直接处理项目冗余。
+
+2026-12-28，`Ericsunsk/hysteria2-script@dcbeae9` 让菜单与 CLI 共用命令分派。旧版 `hy2 upgrade` 校验候选脚本时检查顶格的 `case` 和最后一个非空行的 `esac`，因此保留了这两个入口标记。Docker 菜单每次刷新由 3 次容器查询减至 1 次，切换镜像后仍重新核验状态。安装用一次 Bash 读取替代 4 次 `cut`，备份恢复复用首次解析的证书路径。
+
+2026-12-28，`Ericsunsk/hysteria2-script@dcbeae9` 的 macOS Bash 3.2 隔离回归由 96 项增至 99 项，全部通过。新增用例覆盖 Docker 运行与停机时的查询次数，以及未知命令进入数字菜单的行为。另用临时命令桩对照 `Ericsunsk/hysteria2-script@ddd060e`，121 个入口场景的输出、动作、参数与退出码一致，6 个自更新格式校验场景通过。
+
 [返回索引](index.md)
